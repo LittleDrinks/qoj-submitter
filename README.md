@@ -6,26 +6,15 @@
 
 ## 安装
 
-需要 Python 3.10 或更新版本、Git 和 [pipx](https://pipx.pypa.io/)。Ubuntu 可以这样安装：
+需要 Python 3.10 或更新版本、Git 和 [pipx](https://pipx.pypa.io/)。初次安装、更新和重装都使用同一条命令。
 
 ```bash
-sudo apt install git pipx
-pipx ensurepath
+pipx install --force 'git+https://github.com/LittleDrinks/qoj-submitter.git'
 ```
 
-根据 `pipx ensurepath` 的提示重新打开终端，然后从 GitHub 安装：
+这条命令会安装 GitHub 默认分支的最新提交。如果网络出错，恢复连接后直接重跑。
 
-```bash
-pipx install 'git+https://github.com/LittleDrinks/qoj-submitter.git'
-```
-
-更新到 GitHub 的最新版本：
-
-```bash
-pipx reinstall qoj-submitter-direct
-```
-
-安装后提供 `qoj` 和 `qoj-submit` 两个命令，不会替换系统已有的 `submit`。
+安装后提供 `qoj`、`qoj-submit` 和 `submit`。已有同名命令时，`--force` 会覆盖 pipx 命令目录里的同名入口。
 
 ## 快速开始
 
