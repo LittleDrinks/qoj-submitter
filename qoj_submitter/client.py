@@ -24,10 +24,17 @@ class TransientReadError(QojError):
 
 
 class ChallengeError(QojError):
-    pass
+    def __init__(self, url):
+        parsed = urlparse(url)
+        self.url = parsed._replace(params="", query="", fragment="").geturl()
+        super().__init__(f"Cloudflare challenged the CLI. Open {self.url} in your regular browser.")
 
 
 class UnknownSubmission(QojError):
+    pass
+
+
+class UploadChallenge(UnknownSubmission):
     pass
 
 
@@ -187,8 +194,9 @@ class QojClient:
                     raise QojError(f"Network read failed: {exc.__class__.__name__}") from exc
                 if response is not None:
                     if response.headers.get('cf-mitigated') == 'challenge':
+                        self.log('challenge', parsed.path)
                         if self.on_challenge is None:
-                            raise ChallengeError("Cloudflare verification required; complete verification in your browser, then retry")
+                            raise ChallengeError(url)
                         started = time.monotonic()
                         try:
                             self.on_challenge(url)
@@ -228,9 +236,12 @@ class QojClient:
         response = self.get("/")
         return logged_in_user(soup(response.text))
 
-    def login(self, username, password):
-        response = self.get("/login")
-        token = login_token(response.text)
+    def prepare_login(self):
+        return login_token(self.get("/login").text)
+
+    def login(self, username, password, *, token=None):
+        if token is None:
+            token = self.prepare_login()
         hashed = hashlib.md5(password.encode("utf-8"), usedforsecurity=False).hexdigest()
         try:
             response = self.session.post(self.base + "/login", data={
@@ -239,6 +250,8 @@ class QojClient:
             }, timeout=TIMEOUT, allow_redirects=False)
         except requests.RequestException as exc:
             raise QojError(f"Login request failed: {exc.__class__.__name__}") from exc
+        if response.headers.get('cf-mitigated') == 'challenge':
+            raise ChallengeError(self.base + "/login")
         if response.status_code != 200:
             raise QojError(f"Login failed: HTTP {response.status_code}")
         result = response.text.strip()
@@ -395,12 +408,13 @@ class QojClient:
                 return self.recover_submission(form.action, contents, language, cid, before)
             raise UnknownSubmission("Upload response lost; recover the saved receipt") from exc
         if response.headers.get('cf-mitigated') == 'challenge':
+            self.log('challenge', urlparse(form.action).path)
             if self.on_challenge is not None:
                 try:
                     self.on_challenge(form.action)
                 except QojError as exc:
                     raise UnknownSubmission(f"Receipt verification paused: {exc}") from exc
-            raise UnknownSubmission("Cloudflare verification required; recover the saved receipt after verification")
+            raise UploadChallenge("Cloudflare challenged the upload response")
         if response.status_code >= 500 or response.status_code == 408:
             if recover_receipt:
                 return self.recover_submission(form.action, contents, language, cid, before)

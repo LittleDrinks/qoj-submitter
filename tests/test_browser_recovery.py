@@ -1,12 +1,14 @@
 """Challenge recovery through the public client and command interfaces."""
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import requests
 
-from qoj_submitter.browser import BrowserError, BrowserSession, ChallengeRecovery
+from qoj_submitter.browser import open_page
+from qoj_submitter.cli import execute, parser
 from qoj_submitter.client import QojClient, QojError, SubmissionForm, UnknownSubmission
 
 
@@ -59,58 +61,61 @@ class ChallengeHandoffTests(unittest.TestCase):
             client.get('/')
         self.assertEqual(session.get.call_count, 1)
 
-
-class RecoveryPolicyTests(unittest.TestCase):
-    def test_auto_open_uses_interactive_terminal_or_explicit_browser(self):
-        client = QojClient('https://qoj.ac')
-        for terminal, executable, disabled, enabled in [
-            (True, None, False, True), (False, None, False, False),
-            (False, sys.executable, False, True), (True, None, True, False)]:
-            with self.subTest(terminal=terminal, explicit=bool(executable), disabled=disabled):
-                with patch('sys.stdin.isatty', return_value=terminal):
-                    with ChallengeRecovery(client, executable=executable, disabled=disabled):
-                        self.assertEqual(client.on_challenge is not None, enabled)
-                self.assertIsNone(client.on_challenge)
-
-    def test_repeated_challenge_opens_one_browser_per_command(self):
-        session = requests.Session()
-        session.get = Mock(return_value=response(403, **{'cf-mitigated': 'challenge'}))
-        client = QojClient('https://qoj.ac', session=session)
-        with patch('qoj_submitter.browser.BrowserSession') as browser:
-            with ChallengeRecovery(client, executable=sys.executable):
-                with self.assertRaisesRegex(QojError, 'still required'):
-                    client.get('/')
-            browser.assert_called_once()
-            browser.return_value.verify.assert_called_once()
-        self.assertEqual(session.get.call_count, 2)
-
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux graphical session check')
-    def test_no_graphical_session_returns_before_browser_launch(self):
-        with patch.dict(os.environ, {'DISPLAY': '', 'WAYLAND_DISPLAY': ''}):
-            with patch('qoj_submitter.browser.subprocess.Popen') as launch:
-                with self.assertRaisesRegex(BrowserError, 'graphical session'):
-                    BrowserSession('https://qoj.ac', sys.executable).start([])
-            launch.assert_not_called()
+    def test_login_handoff_opens_the_page_and_points_to_the_saved_session(self):
+        for method in ('GET', 'POST'):
+            with self.subTest(method=method):
+                session = requests.Session()
+                challenge = response(403, **{'cf-mitigated': 'challenge'})
+                form = response(text="<script>function submitLoginPost() {x={_token: 'abc'};}</script>")
+                session.get = Mock(return_value=challenge if method == 'GET' else form)
+                session.post = Mock(return_value=challenge)
+                client = QojClient('https://qoj.ac', session=session)
+                args = parser().parse_args(['login'])
+                with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'XDG_DATA_HOME': root}), \
+                        patch('qoj_submitter.cli.QojClient', return_value=client), \
+                        patch('builtins.input', return_value='Tester') as username_prompt, \
+                        patch('getpass.getpass', return_value='fixture-password') as password_prompt, \
+                        patch('qoj_submitter.cli.open_page') as launch:
+                    with self.assertRaises(QojError) as caught:
+                        execute(args)
+                launch.assert_called_once_with('https://qoj.ac/login')
+                self.assertIn('qoj status', str(caught.exception))
+                self.assertEqual(session.get.call_count, 1)
+                self.assertEqual(session.post.call_count, int(method == 'POST'))
+                self.assertEqual(username_prompt.call_count, int(method == 'POST'))
+                self.assertEqual(password_prompt.call_count, int(method == 'POST'))
 
 
-class CleanupTests(unittest.TestCase):
-    def test_export_and_close_failures_preserve_success_or_original_error(self):
-        for original in (None, UnknownSubmission('saved receipt check'), KeyboardInterrupt()):
-            for failing in ('export_cookies', 'close'):
-                with self.subTest(original=type(original).__name__, failing=failing):
-                    client = QojClient('https://qoj.ac')
-                    recovery = ChallengeRecovery(client, disabled=True)
-                    recovery.browser = Mock()
-                    getattr(recovery.browser, failing).side_effect = BrowserError('cleanup failed')
-                    if original is None:
-                        with recovery:
-                            pass
-                    else:
-                        with self.assertRaises(type(original)) as caught:
-                            with recovery:
-                                raise original
-                        self.assertIs(caught.exception, original)
-                    recovery.browser.close.assert_called_once()
+class BrowserLaunchTests(unittest.TestCase):
+    url = 'https://qoj.ac/contest/1/submissions'
+
+    def test_wsl_uses_windows_default_browser(self):
+        with patch('sys.stdin.isatty', return_value=True), patch('sys.platform', 'linux'), \
+                patch('platform.release', return_value='6.18.33.2-microsoft-standard-WSL2'), \
+                patch('shutil.which', return_value='/mnt/c/Windows/System32/rundll32.exe'), \
+                patch('subprocess.Popen') as launch:
+            open_page(self.url)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0], [
+            '/mnt/c/Windows/System32/rundll32.exe', 'url.dll,FileProtocolHandler', self.url,
+        ])
+
+    def test_explicit_browser_gets_only_the_url(self):
+        executable = os.path.abspath('Firefox Browser')
+        with patch('sys.stdin.isatty', return_value=False), patch('subprocess.Popen') as launch:
+            open_page(self.url, executable=executable)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0], [executable, self.url])
+
+    def test_disabled_or_noninteractive_does_not_launch(self):
+        with patch('sys.stdin.isatty', return_value=False), patch('subprocess.Popen') as launch:
+            open_page(self.url)
+            open_page(self.url, executable=sys.executable, disabled=True)
+        launch.assert_not_called()
+
+    def test_launcher_failure_leaves_manual_handoff_available(self):
+        with patch('subprocess.Popen', side_effect=OSError):
+            open_page(self.url, executable=sys.executable)
 
 
 if __name__ == '__main__':

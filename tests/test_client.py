@@ -77,7 +77,7 @@ class ProtocolTests(unittest.TestCase):
         session = Mock()
         session.headers = {}
         session.get.return_value = Mock(status_code=200, url="https://qoj.ac/login", text="<script>function submitLoginPost() {x={_token: 'abc'};}</script>")
-        session.post.return_value = Mock(status_code=200, text="2fa")
+        session.post.return_value = Mock(status_code=200, text="2fa", headers={})
         with self.assertRaisesRegex(QojError, "Two-factor"):
             QojClient("https://qoj.ac", session).login("user", "secret")
 

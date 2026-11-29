@@ -11,10 +11,10 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .client import QojClient, QojError, UnknownSubmission, base_url, contest_id
+from .client import ChallengeError, QojClient, QojError, UnknownSubmission, UploadChallenge, base_url, contest_id
 from .samples import download, write_archives
 from .operations import Operations, baseline, record, timeline, dump
-from .browser import ChallengeRecovery
+from .browser import open_page
 
 
 def state_dir():
@@ -119,15 +119,10 @@ def positive_timeout(value):
 
 def add_browser_args(p):
     choice = p.add_mutually_exclusive_group()
-    choice.add_argument('--browser', metavar='PATH', help='browser executable for human verification (also enables it outside a terminal)')
-    choice.add_argument('--no-browser', action='store_true', help='return the challenge error without opening a browser')
-    p.add_argument('--browser-timeout', type=positive_timeout, default=300, metavar='SECONDS',
-                   help='human verification timeout (default: 300)')
-
-
-def browser_recovery(client, args):
-    return ChallengeRecovery(client, executable=getattr(args, 'browser', None),
-        disabled=getattr(args, 'no_browser', False), timeout=getattr(args, 'browser_timeout', 300))
+    choice.add_argument('--browser', metavar='PATH', help='open the handoff link in this browser')
+    choice.add_argument('--no-browser', action='store_true', help='print the handoff link without opening it')
+    # Accept the old option in scripts. The handoff no longer waits for the browser.
+    p.add_argument('--browser-timeout', type=positive_timeout, help=argparse.SUPPRESS)
 
 
 def add_submit_args(p):
@@ -149,12 +144,25 @@ def check_contest_host(value, host):
 def run_submit(args, root, config):
     host = config["host"]
     client = make_client(root, host)
-    with browser_recovery(client, args) as recovery:
-        submit_with_client(args, root, config, client, recovery)
+    try:
+        submit_with_client(args, root, config, client)
+    except ChallengeError as exc:
+        open_page(exc.url, executable=getattr(args, 'browser', None),
+                  disabled=getattr(args, 'no_browser', False))
+        if args.dry_run:
+            action = "You can check the problem page there."
+        elif args.contest:
+            action = f"Open the problem and check for an earlier upload before submitting {args.filename}."
+        else:
+            action = f"You can submit the file there ({args.filename})."
+        raise QojError(
+            f"{exc} No source was uploaded by this command. "
+            f"Complete verification or sign in if prompted. {action}"
+        ) from exc
     save_submission_cookies(root, client)
 
 
-def submit_with_client(args, root, config, client, recovery):
+def submit_with_client(args, root, config, client):
     host = config["host"]
     bound = config["contests"].get(host)
     if args.contest:
@@ -182,24 +190,20 @@ def submit_with_client(args, root, config, client, recovery):
             if operation["source"] != contents or operation["language"] != language:
                 raise QojError(f"Operation {operation['id']} has a saved source; run qoj recover {operation['id']} "
                                f"or qoj recover {operation['id']} --abandon before a new upload")
-            recover_operation(client, operations, operation)
+            recover_operation(client, operations, operation, args)
         else:
             form = client.form(contest["id"], problem["id"])
-            form_generation = recovery.generation
             language = choose_language(form.languages, args.language, path.name)
             print(f"File: {path}\nContest: {contest['name']} ({contest['id']})\nProblem: {label} - {problem['name']}\nLanguage: {language}\nSite: {host}")
             if args.dry_run:
                 print("Dry run: no submission sent.")
             elif args.assume_yes or input("Submit? [y/N] ").strip().lower() in ("y", "yes"):
-                before = client.submission_snapshot(contest["id"])
+                try:
+                    before = client.submission_snapshot(contest["id"])
+                except ChallengeError as exc:
+                    raise ChallengeError(f"{host}/contest/{contest['id']}/problem/{problem['id']}") from exc
                 if form.account and form.account != before[0]:
                     raise QojError("The QOJ account changed before upload; retry with the intended account")
-                if recovery.generation != form_generation:
-                    form = client.form(contest["id"], problem["id"])
-                    if form.account and form.account != before[0]:
-                        raise QojError("The QOJ account changed during verification; retry with the intended account")
-                    if language not in form.languages:
-                        raise QojError("The selected language changed during verification; retry the command")
                 operation = operations.start(host, contest["id"], problem["id"], form, language, contents, before)
                 client.log('operation', f"start {contest['id']}/{problem['id']} {language}", operation['id'])
                 print(f"Operation {operation['id']} saved. Resume verification: qoj recover {operation['id']}", flush=True)
@@ -207,7 +211,8 @@ def submit_with_client(args, root, config, client, recovery):
                     receipt = client.submit(form, path.name, contents, language, contest["id"], recover_receipt=False)
                 except UnknownSubmission as exc:
                     client.log('operation', f"upload outcome unknown: {exc}", operation['id'])
-                    recover_operation(client, operations, operation)
+                    recover_operation(client, operations, operation, args,
+                                      upload_challenged=isinstance(exc, UploadChallenge))
                 except QojError as exc:
                     client.log('operation', f"rejected: {exc}", operation['id'])
                     operations.finish(operation['id'], 'rejected')
@@ -227,7 +232,7 @@ def confirm_operation(operations, operation, receipt):
         print(f"Receipt is confirmed; save it above. Local state update failed: {type(exc).__name__}", file=sys.stderr)
 
 
-def recover_operation(client, operations, operation):
+def recover_operation(client, operations, operation, args, *, upload_challenged=False):
     print(f"Recovering operation {operation['id']} ({operation['host']}, contest {operation['cid']})", flush=True)
     client.log('recover', f"{operation['cid']}/{operation['pid']}", operation['id'])
     try:
@@ -235,7 +240,20 @@ def recover_operation(client, operations, operation):
                                             operation['cid'], baseline(operation))
     except UnknownSubmission as exc:
         client.log('recover-paused', str(exc), operation['id'])
-        raise UnknownSubmission(f"{exc}. Continue with qoj recover {operation['id']}") from exc
+        url = f"{operation['host']}/contest/{operation['cid']}/submissions"
+        reason = str(exc)
+        lookup_challenged = isinstance(exc.__cause__, ChallengeError)
+        if lookup_challenged:
+            reason = "Cloudflare blocked receipt lookup"
+        elif upload_challenged:
+            reason = f"Cloudflare challenged the upload response. {exc}"
+        if upload_challenged or lookup_challenged:
+            open_page(url, executable=args.browser, disabled=args.no_browser)
+        raise UnknownSubmission(
+            f"{reason}. Open {url} and sign in if prompted. "
+            f"Check for the upload in your browser before submitting again. "
+            f"To retry the read-only lookup, run qoj recover {operation['id']}."
+        ) from exc
     confirm_operation(operations, operation, receipt)
 
 
@@ -293,8 +311,7 @@ def run_recover(args, root):
                 print(f"Operation {operation['id']} released; submit can start a new operation.")
             return
         client = make_client(root, operation['host'])
-        with browser_recovery(client, args):
-            recover_operation(client, operations, operation)
+        recover_operation(client, operations, operation, args)
         save_submission_cookies(root, client)
 
 
@@ -308,12 +325,22 @@ def execute(args):
     elif args.command == "login":
         host = base_url(args.url)
         client = QojClient(host)
-        username = input("QOJ username: ").strip()
-        password = getpass.getpass("QOJ password: ")
-        if not username or not password:
-            raise QojError("Username and password are required")
-        client.login(username, password)
-        del password
+        try:
+            token = client.prepare_login()
+            username = input("QOJ username: ").strip()
+            password = getpass.getpass("QOJ password: ")
+            try:
+                if not username or not password:
+                    raise QojError("Username and password are required")
+                client.login(username, password, token=token)
+            finally:
+                del password
+        except ChallengeError as exc:
+            open_page(exc.url)
+            raise QojError(
+                f"{exc} Run qoj status to check your saved CLI session. "
+                "If it shows the intended account, you can keep using that session."
+            ) from exc
         jar = http.cookiejar.MozillaCookieJar(str(root / (urlparse(host).hostname + ".cookies")))
         for cookie in client.session.cookies:
             jar.set_cookie(cookie)

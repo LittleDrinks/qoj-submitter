@@ -221,12 +221,15 @@ class CliRecoveryTests(unittest.TestCase):
     def test_cloudflare_challenge_preserves_intent_for_later_recovery(self):
         self.server.release.set()
         self.server.challenge = True
+        self.server.post_response = (403, {'cf-mitigated': 'challenge'})
         result = self.run_cli('submit', str(self.source), '-y')
         self.assertEqual(result[0], 2, result)
         self.assertIn('Cloudflare', result[2])
+        self.assertIn('https://qoj.ac/contest/4600/submissions', result[2])
+        self.assertIn('Check for the upload in your browser before submitting again', result[2])
         self.assertIn('qoj recover 1', result[2])
         self.server.challenge = False
-        self.assert_ok(self.run_cli('submit', str(self.source), '-y'))
+        self.assert_ok(self.run_cli('qoj', 'recover', '1'))
         self.assertEqual(len(self.server.uploads), 1)
 
     def test_challenge_before_upload_stops_with_an_actionable_error(self):
@@ -234,7 +237,21 @@ class CliRecoveryTests(unittest.TestCase):
         result = self.run_cli('submit', str(self.source), '-y')
         self.assertEqual(result[0], 1, result)
         self.assertIn('Cloudflare', result[2])
+        self.assertIn('https://qoj.ac/contest/4600/problem/23604', result[2])
+        self.assertIn('No source was uploaded', result[2])
+        self.assertIn('submit the file there', result[2])
         self.assertEqual(len(self.server.uploads), 0)
+
+    def test_upload_only_challenge_provides_submissions_link_when_receipt_is_missing(self):
+        self.server.release.set()
+        self.server.post_response = (403, {'cf-mitigated': 'challenge'})
+        self.server.hidden_source = 3
+        result = self.run_cli('qoj', 'submit', str(self.source), '-y', '--no-browser')
+        self.assertEqual(result[0], 2, result)
+        self.assertIn('Cloudflare challenged the upload response', result[2])
+        self.assertIn('https://qoj.ac/contest/4600/submissions', result[2])
+        self.assertIn('qoj recover 1', result[2])
+        self.assertEqual(len(self.server.uploads), 1)
 
     def test_server_error_after_acceptance_recovers_receipt(self):
         self.server.release.set()
@@ -243,6 +260,15 @@ class CliRecoveryTests(unittest.TestCase):
         self.assert_ok(result)
         self.assertIn('/submission/1', result[1])
         self.assertEqual(len(self.server.uploads), 1)
+
+    def test_upload_redirects_do_not_repeat_the_post(self):
+        self.server.release.set()
+        for status in (307, 308):
+            with self.subTest(status=status):
+                self.server.post_response = (status, {'Location': '/contest/4600/submissions'})
+                result = self.run_cli('submit', str(self.source), '-y')
+                self.assert_ok(result)
+                self.assertEqual(len(self.server.uploads), status - 306)
 
     def test_persistent_read_failures_stop_and_later_resume_without_uploading(self):
         self.server.release.set()
