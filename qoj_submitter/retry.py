@@ -10,16 +10,17 @@ class ReadFailure(Exception):
 
 
 class ReadBudget:
-    def __init__(self, seconds=20, requests=12):
+    def __init__(self, seconds=20, requests=12, request_timeout=8):
         self.deadline = time.monotonic() + seconds
         self.requests = requests
+        self.request_timeout = request_timeout
 
     def take(self):
         remaining = self.deadline - time.monotonic()
         if self.requests <= 0 or remaining <= 0:
             raise ReadFailure('Read retry budget exhausted; try recovery again later')
         self.requests -= 1
-        return min(8, remaining)
+        return min(self.request_timeout, remaining)
 
     def pause(self, attempt, retry_after=None):
         delay = random.uniform(0.2, min(2, 0.5 * 2 ** attempt))

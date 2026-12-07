@@ -37,7 +37,12 @@ class Handler(BaseHTTPRequestHandler):
         if state.challenge and (state.uploads or state.challenge_before):
             self.reply('Verify your browser', 200, {'cf-mitigated': 'challenge'})
             return
-        if self.path == '/contest/4600':
+        if self.path == '/':
+            if state.session_cookie and self.headers.get('Cookie') == state.session_cookie:
+                self.reply(f"<a href='/logout'>Logout</a><a href='/user/profile/{state.user}'>My Profile</a>")
+            else:
+                self.reply("<a href='/login'>Login</a>")
+        elif self.path == '/contest/4600':
             self.reply("<title>Recovery test</title><table><tr><td>A</td>"
                        "<td><a href='/contest/4600/problem/23604'>Example</a></td></tr></table>")
         elif self.path == '/contest/4600/problem/23604':
@@ -76,6 +81,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply('Not found', 404)
 
     def do_POST(self):
+        if self.server.session_cookie and self.headers.get('Cookie') != self.server.session_cookie:
+            self.reply('Login required', 403)
+            return
         self.server.upload_pid = int(self.headers['X-Qoj-Test-Pid'])
         self.server.uploads.append(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.accepted.set()
@@ -103,6 +111,7 @@ class CliRecoveryTests(unittest.TestCase):
         self.server.list_requests = 0
         self.server.retry_after = '0'
         self.server.user = 'Tester'
+        self.server.session_cookie = None
         self.server.challenge = False
         self.server.challenge_before = False
         self.server.post_response = None
@@ -164,6 +173,56 @@ class CliRecoveryTests(unittest.TestCase):
         self.assertIn('https://qoj.ac/submission/1', result[1])
         self.assertEqual(len(self.server.uploads), 1)
         self.assertIn(SOURCE, self.server.uploads[0])
+
+    def test_imported_session_is_used_by_standalone_submit(self):
+        self.server.session_cookie = 'UOJSESSID=valid-session'
+        self.server.release.set()
+        session_file = self.root / 'session cookies.txt'
+        session_file.write_text(
+            '# Netscape HTTP Cookie File\n'
+            '#HttpOnly_qoj.ac\tFALSE\t/\tTRUE\t0\tUOJSESSID\tvalid-session\n'
+            'qoj.ac\tFALSE\t/\tTRUE\t0\tcf_clearance\tunused\n'
+            'qoj.ac\tFALSE\t/\tTRUE\t1\told_cookie\texpired\n'
+            'contest.ucup.ac\tFALSE\t/\tTRUE\t0\tUOJSESSID\tother-site\n',
+            encoding='utf-8',
+        )
+        result = self.run_cli('qoj', 'login', '--session-file', str(session_file))
+        self.assert_ok(result)
+        self.assertIn('Logged in to https://qoj.ac as Tester', result[1])
+        result = self.run_cli('qoj', 'status')
+        self.assert_ok(result)
+        self.assertIn('Login: logged in as Tester', result[1])
+        result = self.run_cli('submit', 'a.cpp', '-y')
+        self.assert_ok(result)
+        self.assertIn('https://qoj.ac/submission/1', result[1])
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertIn(SOURCE, self.server.uploads[0])
+        saved = self.root / 'state' / 'qoj-submitter' / 'qoj.ac.cookies'
+        for unwanted in ('cf_clearance', 'old_cookie', 'other-site'):
+            self.assertNotIn(unwanted, saved.read_text(encoding='utf-8'))
+
+    def test_failed_import_preserves_the_previous_session(self):
+        self.server.session_cookie = 'UOJSESSID=previous-session'
+        session_file = self.root / 'session.cookies'
+        session_file.write_text(
+            '# Netscape HTTP Cookie File\n'
+            'qoj.ac\tFALSE\t/\tTRUE\t0\tUOJSESSID\tprevious-session\n',
+            encoding='utf-8',
+        )
+        self.assert_ok(self.run_cli('qoj', 'login', '--session-file', str(session_file)))
+        session_file.write_text(session_file.read_text(encoding='utf-8').replace(
+            'previous-session', 'rejected-session'), encoding='utf-8')
+        self.server.challenge_before = True
+        for challenge, message in ((False, 'did not accept'), (True, 'Cloudflare blocked')):
+            with self.subTest(challenge=challenge):
+                self.server.challenge = challenge
+                result = self.run_cli('qoj', 'login', '--session-file', str(session_file))
+                self.assertEqual(result[0], 1, result)
+                self.assertIn(message, result[2])
+                self.server.challenge = False
+                result = self.run_cli('qoj', 'status')
+                self.assert_ok(result)
+                self.assertIn('Login: logged in as Tester', result[1])
 
     def test_lost_response_recovers_through_temporary_read_failure_and_delayed_source(self):
         self.server.release.set()

@@ -61,7 +61,7 @@ class ChallengeHandoffTests(unittest.TestCase):
             client.get('/')
         self.assertEqual(session.get.call_count, 1)
 
-    def test_login_handoff_opens_the_page_and_points_to_the_saved_session(self):
+    def test_terminal_login_reports_cloudflare_without_opening_a_browser(self):
         for method in ('GET', 'POST'):
             with self.subTest(method=method):
                 session = requests.Session()
@@ -78,12 +78,13 @@ class ChallengeHandoffTests(unittest.TestCase):
                         patch('qoj_submitter.cli.open_page') as launch:
                     with self.assertRaises(QojError) as caught:
                         execute(args)
-                launch.assert_called_once_with('https://qoj.ac/login')
-                self.assertIn('qoj status', str(caught.exception))
+                username_prompt.assert_called_once()
+                password_prompt.assert_called_once()
+                launch.assert_not_called()
+                self.assertIn('Cloudflare blocked the terminal login', str(caught.exception))
+                self.assertIn('https://qoj.ac/login', str(caught.exception))
                 self.assertEqual(session.get.call_count, 1)
                 self.assertEqual(session.post.call_count, int(method == 'POST'))
-                self.assertEqual(username_prompt.call_count, int(method == 'POST'))
-                self.assertEqual(password_prompt.call_count, int(method == 'POST'))
 
 
 class BrowserLaunchTests(unittest.TestCase):

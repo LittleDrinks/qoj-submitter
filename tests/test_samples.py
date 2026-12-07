@@ -5,8 +5,18 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 
+import requests
+
 from qoj_submitter.client import QojClient, QojError
 from qoj_submitter.samples import attachment_files, download, organize, write_archives, zip_bytes
+
+
+def attachment_response(body=b"", status=200):
+    response = requests.Response()
+    response.url = "https://qoj.ac/download.php"
+    response.status_code = status
+    response.raw = io.BytesIO(body)
+    return response
 
 
 class SamplesTests(unittest.TestCase):
@@ -34,8 +44,8 @@ class SamplesTests(unittest.TestCase):
     def test_download_missing_and_interactive(self):
         client = Mock()
         client.get.side_effect = [
-            Mock(status_code=200, url="https://qoj.ac/download.php", content=zip_bytes({"one.in": b"x", "judge.cpp": b"code"})),
-            Mock(status_code=404, url="https://qoj.ac/download.php", content=b""),
+            attachment_response(zip_bytes({"one.in": b"x", "judge.cpp": b"code"})),
+            attachment_response(status=404),
         ]
         contest = {"id": "1", "problems": {"A": {"id": "2"}, "B": {"id": "3"}}}
         samples, extras, warnings = download(client, contest)
@@ -45,8 +55,32 @@ class SamplesTests(unittest.TestCase):
 
     def test_html_error_is_not_reported_as_missing(self):
         client = Mock()
-        client.get.return_value = Mock(status_code=200, url="https://qoj.ac/download.php", content=b"<!doctype html>challenge")
+        client.get.return_value = attachment_response(b"<!doctype html>challenge")
         with self.assertRaisesRegex(QojError, "HTML"):
+            download(client, {"id": "1", "problems": {"A": {"id": "2"}}})
+
+    def test_interrupted_attachment_restarts_with_an_empty_file(self):
+        def interrupted(_):
+            yield b"partial transfer"
+            raise requests.exceptions.ChunkedEncodingError()
+
+        client = Mock()
+        first = attachment_response()
+        first.iter_content = interrupted
+        data = zip_bytes({"1.in": b"input", "1.ans": b"answer"})
+        client.get.side_effect = [first, attachment_response(data)]
+        with tempfile.TemporaryDirectory() as directory:
+            samples, _, warnings = download(
+                client, {"id": "1", "problems": {"A": {"id": "2"}}}, Path(directory))
+            self.assertEqual(samples["samples-A/1.in"].read_bytes(), b"input")
+            self.assertFalse(warnings)
+        self.assertEqual(client.get.call_count, 2)
+        self.assertTrue(first.raw.closed)
+
+    def test_incomplete_zip_is_reported(self):
+        client = Mock()
+        client.get.return_value = attachment_response(b"PK\x03\x04partial")
+        with self.assertRaisesRegex(QojError, "incomplete ZIP"):
             download(client, {"id": "1", "problems": {"A": {"id": "2"}}})
 
     def test_no_overwrite_without_force(self):
