@@ -4,13 +4,14 @@ import hashlib
 import json
 import re
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-from .curl_adapter import CurlAdapter
+from .curl_adapter import AttachmentTooLarge, CurlAdapter
 from .errors import QojError
 from .retry import ReadBudget, ReadFailure
 
@@ -170,8 +171,9 @@ class QojClient:
             from .operations import record
             record(self.diagnostics, operation_id, event, detail)
 
-    def get(self, path, allow_404=False):
-        budget = self._read_budget or ReadBudget(requests=6)
+    def get(self, path, allow_404=False, *, stream=False):
+        budget = self._read_budget or (ReadBudget(seconds=180, requests=6, request_timeout=60)
+                                       if stream else ReadBudget(requests=6))
         url = urljoin(self.base + "/", path)
         attempt = 0
         reason = "Read failed"
@@ -182,7 +184,8 @@ class QojClient:
             try:
                 timeout = budget.take()
                 try:
-                    response = self.session.get(url, timeout=timeout, allow_redirects=False)
+                    options = {'stream': True} if stream else {}
+                    response = self.session.get(url, timeout=timeout, allow_redirects=False, **options)
                 except (requests.Timeout, requests.ConnectionError) as exc:
                     if isinstance(exc, requests.exceptions.SSLError):
                         self.log('read-error', f"{path} TLS verification failed")
@@ -190,41 +193,50 @@ class QojClient:
                     reason = f"Network read failed: {exc.__class__.__name__}"
                     self.log('read-error', f"{path} {reason}")
                     response = None
+                except AttachmentTooLarge as exc:
+                    raise QojError(str(exc)) from exc
                 except requests.RequestException as exc:
                     raise QojError(f"Network read failed: {exc.__class__.__name__}") from exc
                 if response is not None:
-                    if response.headers.get('cf-mitigated') == 'challenge':
-                        self.log('challenge', parsed.path)
-                        if self.on_challenge is None:
-                            raise ChallengeError(url)
-                        started = time.monotonic()
-                        try:
-                            self.on_challenge(url)
-                        finally:
-                            # Human verification has its own timeout, outside the read budget.
-                            budget.deadline += time.monotonic() - started
-                        continue
-                    parsed = urlparse(response.url)
-                    if f"{parsed.scheme}://{parsed.netloc}" != self.base:
-                        raise QojError("Unexpected redirect to another host")
-                    if response.status_code in (301, 302, 303, 307, 308):
-                        location = response.headers.get('Location')
-                        if not location:
-                            raise QojError("Redirect response is missing its destination")
-                        url = urljoin(url, location)
-                        continue
-                    if response.status_code in (408, 429, 500, 502, 503, 504):
-                        reason = f"QOJ read returned HTTP {response.status_code}"
-                        self.log('read', f"{path} HTTP {response.status_code} retry-after={response.headers.get('Retry-After')}")
-                    else:
-                        if response.status_code in (401, 403):
-                            self.log('read', f"{path} HTTP {response.status_code} cf={response.headers.get('cf-mitigated')}")
-                            raise QojError(f"HTTP {response.status_code}: check your QOJ login and contest access")
-                        if response.status_code >= 400 and not (allow_404 and response.status_code == 404):
-                            raise QojError(f"QOJ returned HTTP {response.status_code}")
-                        size = len(response.content) if isinstance(response.content, (bytes, bytearray)) else -1
-                        self.log('read', f"{path} HTTP {response.status_code} bytes={size}")
-                        return response
+                    with ExitStack() as cleanup:
+                        if stream:
+                            cleanup.callback(response.close)
+                        if response.headers.get('cf-mitigated') == 'challenge':
+                            self.log('challenge', parsed.path)
+                            if self.on_challenge is None:
+                                raise ChallengeError(url)
+                            started = time.monotonic()
+                            try:
+                                self.on_challenge(url)
+                            finally:
+                                # Human verification has its own timeout, outside the read budget.
+                                budget.deadline += time.monotonic() - started
+                            continue
+                        parsed = urlparse(response.url)
+                        if f"{parsed.scheme}://{parsed.netloc}" != self.base:
+                            raise QojError("Unexpected redirect to another host")
+                        if response.status_code in (301, 302, 303, 307, 308):
+                            location = response.headers.get('Location')
+                            if not location:
+                                raise QojError("Redirect response is missing its destination")
+                            url = urljoin(url, location)
+                            continue
+                        if response.status_code in (408, 429, 500, 502, 503, 504):
+                            reason = f"QOJ read returned HTTP {response.status_code}"
+                            self.log('read', f"{path} HTTP {response.status_code} retry-after={response.headers.get('Retry-After')}")
+                        else:
+                            if response.status_code in (401, 403):
+                                self.log('read', f"{path} HTTP {response.status_code} cf={response.headers.get('cf-mitigated')}")
+                                raise QojError(f"HTTP {response.status_code}: check your QOJ login and contest access")
+                            if response.status_code >= 400 and not (allow_404 and response.status_code == 404):
+                                raise QojError(f"QOJ returned HTTP {response.status_code}")
+                            if stream:
+                                self.log('read', f"{path} HTTP {response.status_code} attachment")
+                                cleanup.pop_all()
+                            else:
+                                size = len(response.content) if isinstance(response.content, (bytes, bytearray)) else -1
+                                self.log('read', f"{path} HTTP {response.status_code} bytes={size}")
+                            return response
                 attempt += 1
                 if attempt >= 3:
                     raise TransientReadError(reason + "; read retry limit reached")
@@ -236,12 +248,8 @@ class QojClient:
         response = self.get("/")
         return logged_in_user(soup(response.text))
 
-    def prepare_login(self):
-        return login_token(self.get("/login").text)
-
-    def login(self, username, password, *, token=None):
-        if token is None:
-            token = self.prepare_login()
+    def login(self, username, password):
+        token = login_token(self.get("/login").text)
         hashed = hashlib.md5(password.encode("utf-8"), usedforsecurity=False).hexdigest()
         try:
             response = self.session.post(self.base + "/login", data={

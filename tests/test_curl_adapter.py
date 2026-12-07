@@ -45,7 +45,9 @@ class CurlTransportTests(unittest.TestCase):
         session.mount("http://", CurlAdapter())
         url = f"http://127.0.0.1:{server.server_port}/"
         try:
-            self.assertEqual(session.get(url, timeout=5).text, "ready")
+            with session.get(url, timeout=5, stream=True) as response:
+                self.assertEqual(list(response.iter_content(2)), [b"re", b"ad", b"y"])
+            self.assertTrue(response.raw.closed)
             response = session.post(url, files={"code": ("a.cpp", b"sample-code")}, timeout=5)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(session.get(url, timeout=5).text, "ready")

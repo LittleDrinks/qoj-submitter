@@ -1,6 +1,6 @@
 # QOJ Submitter
 
-一个直接与 QOJ 通信的命令行工具，支持登录、绑定比赛、下载样例和提交代码。无需常驻服务、浏览器扩展或油猴脚本。
+命令行登录 QOJ、绑定比赛、下载样例和提交代码。支持终端登录和通过 QOJ VP 扩展使用已登录的浏览器，两种方式都无需常驻服务。
 
 支持 `qoj.ac` 和 `contest.ucup.ac`；每个站点的登录会话和比赛绑定分别保存。
 
@@ -35,11 +35,34 @@ qoj login --url https://contest.ucup.ac
 
 `qoj login` 默认登录 `https://qoj.ac`，成功后切换当前站点。比赛绑定按站点独立保存；绑定比赛不会报名或启动虚拟比赛。
 
-`qoj login` 会先读取登录表单，再询问用户名和密码。遇到 Cloudflare 时，终端会给出登录页链接，并在交互式终端里尝试用默认浏览器打开。如果 `qoj status` 已显示你要用的账号，可以继续使用已保存的 CLI 会话。
+`qoj login` 会在终端询问用户名和密码。如果站点要求 Cloudflare 浏览器验证，终端会报出被拦截的登录地址。
+
+也可以导入已有的 QOJ 会话文件，例如从另一台电脑复制过来的本工具 `qoj.ac.cookies` 文件。会话文件默认保存在 `~/.local/share/qoj-submitter/`，设置 `XDG_DATA_HOME` 后则保存在该目录的 `qoj-submitter` 子目录。文件使用 Netscape cookies.txt 格式，并且会话仍须有效。
+
+```bash
+qoj login --session-file ./qoj.ac.cookies
+qoj status
+submit a.cpp
+```
+
+导入时会向对应站点验证会话。验证失败会保留原来的登录状态。Cloudflare 也可能拦截这个请求。
+
+### 使用浏览器里的 QOJ 账号
+
+在 Chrome 或 Ego 加载 [QOJ VP Chromium 开发版](https://github.com/LittleDrinks/qoj-vp)，用同一个浏览器登录 `qoj.ac`，然后运行下面的命令。
+
+```bash
+qoj login --with-browser
+qoj contest 3387
+qoj status
+submit a.cpp
+```
+
+登录、绑定比赛、提交和回执查询会使用浏览器里的 QOJ 会话。用 `qoj login --with-browser --browser PATH` 可以为后续命令保存 Chrome 或 Ego 的启动路径。也可以加 `--no-browser`，把终端显示的链接粘贴到已安装扩展的浏览器地址栏。浏览器登录目前支持 `qoj.ac`，源码大小上限为 512 KiB。运行 `qoj login` 可以改回终端账号密码登录。
 
 ## 提交
 
-`qoj submit` 和 `qoj-submit` 使用相同参数。默认从文件名推断题号和语言，例如 `A.cpp` 对应 A 题、C++20。
+`submit`、`qoj submit` 和 `qoj-submit` 使用相同参数。默认从文件名推断题号和语言，例如 `A.cpp` 对应 A 题、C++20。
 
 ```bash
 qoj-submit A.cpp
@@ -71,6 +94,8 @@ qoj samples --force             # 允许覆盖已有输出文件
 ```
 
 `samples.zip` 中按 `samples-A/1.in`、`samples-A/1.ans` 的格式保存样例。遇到无答案的输入、交互题或其他特殊附件时，命令会输出警告，并将原始内容保存在 `attachment-extras.zip`；不会生成不存在的答案。无附件的题目会在命令输出中标明。已有压缩包默认不会被覆盖。
+
+下载和解压使用临时文件。单题附件压缩包上限为 256 MiB，解压上限为 512 MiB。
 
 ## 会话与安全
 

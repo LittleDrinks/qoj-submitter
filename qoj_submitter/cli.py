@@ -8,6 +8,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import warnings
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -15,6 +17,7 @@ from .client import ChallengeError, QojClient, QojError, UnknownSubmission, Uplo
 from .samples import download, write_archives
 from .operations import Operations, baseline, record, timeline, dump
 from .browser import open_page
+from .workbench import MAX_SOURCE, WorkbenchSession
 
 
 def state_dir():
@@ -45,6 +48,10 @@ def load_config(root):
         base_url(data["host"])
         if not isinstance(data.get("contests"), dict):
             raise ValueError()
+        for key in ("browser_accounts", "browser_launchers"):
+            values = data.get(key, {})
+            if not isinstance(values, dict) or any(not isinstance(value, str) or not value for value in values.values()):
+                raise ValueError()
         return data
     except (ValueError, KeyError, TypeError, QojError) as exc:
         raise QojError("Invalid configuration; inspect " + str(path)) from exc
@@ -69,7 +76,40 @@ def make_client(root, base):
 
 def save_cookies(root, client):
     jar = client.session.cookies
+    if isinstance(client.session, WorkbenchSession):
+        return
     atomic_write(Path(jar.filename), lambda path: jar.save(path, ignore_discard=True, ignore_expires=False))
+
+
+def import_session(client, path):
+    jar = http.cookiejar.MozillaCookieJar(str(path))
+    try:
+        # The standard loader can include the rejected cookie row in a warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            jar.load(ignore_discard=True, ignore_expires=True)
+    except (OSError, UnicodeError):
+        raise QojError("Cannot read session file; expected a Netscape cookies file") from None
+    hostname = urlparse(client.base).hostname
+    for cookie in jar:
+        if cookie.domain.lstrip(".").lower() != hostname:
+            continue
+        if cookie.name.lower().startswith(("cf_", "__cf", "_cf")):
+            continue
+        if cookie.expires == 0:
+            cookie.expires = None
+            cookie.discard = True
+        if not cookie.is_expired():
+            client.session.cookies.set_cookie(cookie)
+    if not client.session.cookies:
+        raise QojError(f"Session file contains no current session cookies for {hostname}")
+    try:
+        username = client.status()
+    except ChallengeError as exc:
+        raise QojError(f"Cloudflare blocked session verification at {exc.url}.") from exc
+    if not username:
+        raise QojError(f"{hostname} did not accept the imported session")
+    return username
 
 
 def choose_language(languages, requested, filename):
@@ -90,9 +130,16 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     login = sub.add_parser("login", help="Log in and save the session locally")
     login.add_argument("--url", default="https://qoj.ac", choices=["https://qoj.ac", "https://contest.ucup.ac"])
+    login_method = login.add_mutually_exclusive_group()
+    login_method.add_argument("--session-file", type=Path, metavar="FILE",
+                              help="import an existing Netscape cookies file")
+    login_method.add_argument("--with-browser", action="store_true", help="use the account signed in through QOJ VP")
+    add_browser_args(login)
     contest = sub.add_parser("contest", help="Bind a contest by ID or URL")
     contest.add_argument("contest")
-    sub.add_parser("status", help="Show current site, verified login and bound contest")
+    status = sub.add_parser("status", help="Show current site, verified login and bound contest")
+    add_browser_args(contest)
+    add_browser_args(status)
     samples = sub.add_parser("samples", help="Download samples for the bound contest")
     samples.add_argument("-c", "--contest", help="contest ID or URL (overrides binding)")
     samples.add_argument("-o", "--output-dir", default=".", help="output directory (default: current directory)")
@@ -141,9 +188,27 @@ def check_contest_host(value, host):
     return contest_id(value)
 
 
+def browser_client(root, host, args, config, stack):
+    session = stack.enter_context(WorkbenchSession(
+        executable=getattr(args, "browser", None) or config.get("browser_launchers", {}).get(host),
+        manual=getattr(args, "no_browser", False),
+        connect_timeout=getattr(args, "browser_timeout", None) or 90))
+    return QojClient(host, session=session, diagnostics=root)
+
+
+def site_client(root, host, config, args, stack):
+    if host in config.get("browser_accounts", {}):
+        return browser_client(root, host, args, config, stack)
+    return make_client(root, host)
+
+
 def run_submit(args, root, config):
-    host = config["host"]
-    client = make_client(root, host)
+    with ExitStack() as stack:
+        client = site_client(root, config["host"], config, args, stack)
+        run_submission(args, root, config, client)
+
+
+def run_submission(args, root, config, client):
     try:
         submit_with_client(args, root, config, client)
     except ChallengeError as exc:
@@ -182,6 +247,9 @@ def submit_with_client(args, root, config, client):
         raise QojError("Cannot read source file: " + str(exc)) from exc
     if not contents:
         raise QojError("Source file is empty")
+    browser_account = config.get("browser_accounts", {}).get(host)
+    if browser_account and len(contents) > MAX_SOURCE and not args.dry_run:
+        raise QojError("Browser submissions support source files up to 512 KiB")
     with Operations(root) as operations:
         pending = operations.pending(host, contest["id"], problem["id"])
         if pending and not args.dry_run:
@@ -204,6 +272,8 @@ def submit_with_client(args, root, config, client):
                     raise ChallengeError(f"{host}/contest/{contest['id']}/problem/{problem['id']}") from exc
                 if form.account and form.account != before[0]:
                     raise QojError("The QOJ account changed before upload; retry with the intended account")
+                if browser_account and browser_account != before[0]:
+                    raise QojError(f"QOJ VP is signed in as {before[0]}. Run qoj login --with-browser to select that account.")
                 operation = operations.start(host, contest["id"], problem["id"], form, language, contents, before)
                 client.log('operation', f"start {contest['id']}/{problem['id']} {language}", operation['id'])
                 print(f"Operation {operation['id']} saved. Resume verification: qoj recover {operation['id']}", flush=True)
@@ -282,7 +352,7 @@ def run_diagnostics(args, root):
         print(f"{stamp}{scope} {row['event']}{detail}")
 
 
-def run_recover(args, root):
+def run_recover(args, root, config, stack):
     with Operations(root) as operations:
         if args.operation is None:
             if args.abandon:
@@ -310,48 +380,66 @@ def run_recover(args, root):
                 operations.finish(operation['id'], 'abandoned')
                 print(f"Operation {operation['id']} released; submit can start a new operation.")
             return
-        client = make_client(root, operation['host'])
+        client = site_client(root, operation['host'], config, args, stack)
         recover_operation(client, operations, operation, args)
         save_submission_cookies(root, client)
 
 
 def execute(args):
+    with ExitStack() as stack:
+        execute_command(args, stack)
+
+
+def execute_command(args, stack):
     root = state_dir()
     config = load_config(root)
     if args.command == "recover":
-        run_recover(args, root)
+        run_recover(args, root, config, stack)
     elif args.command == "diagnostics":
         run_diagnostics(args, root)
     elif args.command == "login":
         host = base_url(args.url)
+        if args.with_browser:
+            if host != "https://qoj.ac":
+                raise QojError("QOJ VP browser login currently supports https://qoj.ac")
+            client = browser_client(root, host, args, config, stack)
+            username = client.status()
+            if username in (None, "(account name unavailable)"):
+                raise QojError("Sign in to https://qoj.ac in the browser with QOJ VP, then retry qoj login --with-browser")
+            config.setdefault("browser_accounts", {})[host] = username
+            if args.browser:
+                config.setdefault("browser_launchers", {})[host] = args.browser
+            config["host"] = host
+            save_config(root, config)
+            print(f"Logged in to {host} as {username} via QOJ VP")
+            return
         client = QojClient(host)
-        try:
-            token = client.prepare_login()
+        if args.session_file is not None:
+            username = import_session(client, args.session_file)
+        else:
             username = input("QOJ username: ").strip()
             password = getpass.getpass("QOJ password: ")
             try:
                 if not username or not password:
                     raise QojError("Username and password are required")
-                client.login(username, password, token=token)
+                client.login(username, password)
+            except ChallengeError as exc:
+                raise QojError(f"Cloudflare blocked the terminal login at {exc.url}.") from exc
             finally:
                 del password
-        except ChallengeError as exc:
-            open_page(exc.url)
-            raise QojError(
-                f"{exc} Run qoj status to check your saved CLI session. "
-                "If it shows the intended account, you can keep using that session."
-            ) from exc
         jar = http.cookiejar.MozillaCookieJar(str(root / (urlparse(host).hostname + ".cookies")))
         for cookie in client.session.cookies:
             jar.set_cookie(cookie)
         client.session.cookies = jar
         save_cookies(root, client)
+        config.get("browser_accounts", {}).pop(host, None)
+        config.get("browser_launchers", {}).pop(host, None)
         config["host"] = host
         save_config(root, config)
         print("Logged in to " + host + " as " + username)
     elif args.command == "contest":
         host = config["host"]
-        client = make_client(root, host)
+        client = site_client(root, host, config, args, stack)
         contest = client.contest(check_contest_host(args.contest, host))
         config["contests"][host] = contest
         save_cookies(root, client)
@@ -364,13 +452,16 @@ def execute(args):
         contest = config["contests"].get(host)
         print("Site: " + host)
         print(f"Contest: {contest['name']} ({contest['id']})" if contest else "Contest: not bound")
-        client = make_client(root, host)
+        client = site_client(root, host, config, args, stack)
         try:
             username = client.status()
         except QojError as exc:
             print("Login: unknown (" + str(exc) + ")")
             raise QojError("Could not verify login status") from exc
         print("Login: " + ("logged in as " + username if username else "not logged in"))
+        browser_account = config.get("browser_accounts", {}).get(host)
+        if browser_account and username != browser_account:
+            raise QojError(f"QOJ VP was configured for {browser_account}. Sign in as that account or run qoj login --with-browser.")
         save_cookies(root, client)
     elif args.command == "samples":
         host = config["host"]
@@ -387,11 +478,12 @@ def execute(args):
         if (output / "samples.zip").exists() and not args.force:
             raise QojError(f"{output / 'samples.zip'} already exists; use --force to replace it")
         print(f"Downloading {contest['name']} ({contest['id']}) from {host}")
-        samples, extras, warnings = download(client, contest)
-        for warning in warnings:
-            print("WARNING: " + warning, file=sys.stderr)
-        for path in write_archives(output, samples, extras, args.force):
-            print("Created: " + str(path))
+        with tempfile.TemporaryDirectory(prefix="qoj-download-") as workspace:
+            samples, extras, warnings = download(client, contest, Path(workspace))
+            for warning in warnings:
+                print("WARNING: " + warning, file=sys.stderr)
+            for path in write_archives(output, samples, extras, args.force):
+                print("Created: " + str(path))
         save_cookies(root, client)
     else:
         run_submit(args, root, config)
