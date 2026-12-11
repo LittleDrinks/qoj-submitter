@@ -1,6 +1,7 @@
 """Use the signed-in QOJ VP browser via an ephemeral loopback connection."""
 
 import base64
+from configparser import ConfigParser, Error as ConfigError
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,6 +12,7 @@ import secrets
 import shutil
 import sys
 from threading import Thread
+from uuid import UUID
 
 import requests
 
@@ -19,6 +21,8 @@ from .client import QojError
 
 
 EXTENSION_ORIGIN = "chrome-extension://ckchbpflecnnhgdlnhcephoepkadfbfa"
+FIREFOX_EXTENSION_ID = "qoj-vp@littledrinks.local"
+FIREFOX_EXECUTABLES = ("firefox-esr", "firefox")
 MAX_SOURCE = 512 * 1024
 MAX_REPLY = 8 * 1024 * 1024
 
@@ -43,7 +47,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         bridge = self.server.bridge
         if (self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"
-                or self.headers.get("Origin") != EXTENSION_ORIGIN
+                or not bridge.accepts_origin(self.headers.get("Origin"))
                 or not compare_digest(self.headers.get("Authorization", "").encode(),
                                            bridge.authorization)):
             self.reply(403)
@@ -75,9 +79,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def chromium():
-    executable = os.environ.get("QOJ_BROWSER")
-    if executable:
-        return executable
     for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
         if executable := shutil.which(name):
             return executable
@@ -88,6 +89,44 @@ def chromium():
                 return str(path)
     path = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     return str(path) if path.is_file() else None
+
+
+def firefox_profile(executable):
+    override = os.environ.get("QOJ_FIREFOX_PROFILE")
+    if override:
+        return Path(override).expanduser()
+
+    profile_root = Path.home() / ".mozilla"
+    names = ("firefox-esr", "firefox") if Path(executable).name == "firefox-esr" else ("firefox", "firefox-esr")
+    for name in names:
+        root = profile_root / name
+        profiles = ConfigParser(interpolation=None)
+        try:
+            profiles.read(root / "profiles.ini", encoding="utf-8")
+            defaults = {root / profiles[section]["Default"] for section in profiles.sections()
+                        if section.startswith("Install") and profiles[section].get("Default")}
+            if not defaults:
+                defaults = {root / profiles[section]["Path"] for section in profiles.sections()
+                            if section.startswith("Profile") and profiles[section].get("Default") == "1"}
+        except (OSError, UnicodeError, ConfigError, KeyError):
+            continue
+        if len(defaults) == 1:
+            return defaults.pop()
+        if defaults:
+            raise QojError("Several Firefox profiles are configured. Set QOJ_FIREFOX_PROFILE to the profile directory shown in about:support.")
+    raise QojError("Firefox profile not found. Set QOJ_FIREFOX_PROFILE to the profile directory shown in about:support.")
+
+
+def firefox_extension_origin(profile):
+    preference = 'user_pref("extensions.webextensions.uuids", '
+    try:
+        for line in (profile / "prefs.js").read_text(encoding="utf-8").splitlines():
+            if line.startswith(preference) and line.endswith(");"):
+                uuids = json.loads(json.loads(line[len(preference):-2]))
+                return "moz-extension://" + str(UUID(uuids[FIREFOX_EXTENSION_ID]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise QojError("Open Firefox with QOJ VP installed before connecting from the terminal.")
 
 
 class WorkbenchSession(requests.Session):
@@ -102,16 +141,28 @@ class WorkbenchSession(requests.Session):
         self.server = None
         self.thread = None
         self.connected = False
+        self.origin = EXTENSION_ORIGIN
+
+    def accepts_origin(self, origin):
+        # Firefox can omit Origin for extension fetches covered by host_permissions.
+        # Every request still needs the per-command bearer and exact loopback Host.
+        return origin == self.origin or (origin is None and self.origin.startswith("moz-extension://"))
 
     def start(self):
+        executable = self.executable or os.environ.get("QOJ_BROWSER") or chromium()
+        if not executable:
+            executable = shutil.which("firefox-esr") or shutil.which("firefox")
+        if executable and Path(executable).name in FIREFOX_EXECUTABLES:
+            profile = firefox_profile(executable).resolve()
+            self.origin = firefox_extension_origin(profile)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), BridgeHandler)
         self.server.bridge = self
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         token = self.authorization.decode().split()[1]
-        url = f"{EXTENSION_ORIGIN}/cli.html#{self.server.server_port}/{token}"
+        url = f"{self.origin}/cli.html#{self.server.server_port}/{token}"
         print(f"Connect QOJ VP in your browser: {url}", file=sys.stderr, flush=True)
-        if not self.manual and (executable := self.executable or chromium()):
+        if not self.manual and executable:
             open_page(url, executable=executable)
 
     def close(self):
@@ -155,6 +206,7 @@ class WorkbenchSession(requests.Session):
             response.url = payload["url"]
             response.headers = requests.structures.CaseInsensitiveDict(payload["headers"])
             response._content = base64.b64decode(payload["bodyBase64"], validate=True)
+            response._content_consumed = True
             response.encoding = requests.utils.get_encoding_from_headers(response.headers) or "utf-8"
             return response
         except (KeyError, TypeError, ValueError) as exc:

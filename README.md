@@ -6,13 +6,13 @@
 
 ## 安装
 
-需要 Python 3.10 或更新版本、Git 和 [pipx](https://pipx.pypa.io/)。初次安装、更新和重装都使用同一条命令。
+需要 Python 3.10 或更新版本和 [pipx](https://pipx.pypa.io/)。初次安装、更新和重装都可以使用 GitHub Releases 的 wheel。
 
 ```bash
-pipx install --force 'git+https://github.com/LittleDrinks/qoj-submitter.git'
+pipx install --force 'https://github.com/LittleDrinks/qoj-submitter/releases/download/v0.2.1/qoj_submitter_direct-0.2.1-py3-none-any.whl'
 ```
 
-这条命令会安装 GitHub 默认分支的最新提交。如果网络出错，恢复连接后直接重跑。
+其他版本及对应安装包见 [GitHub Releases](https://github.com/LittleDrinks/qoj-submitter/releases)。
 
 安装后提供 `qoj`、`qoj-submit` 和 `submit`。已有同名命令时，`--force` 会覆盖 pipx 命令目录里的同名入口。
 
@@ -49,16 +49,20 @@ submit a.cpp
 
 ### 使用浏览器里的 QOJ 账号
 
-在 Chrome 或 Ego 加载 [QOJ VP Chromium 开发版](https://github.com/LittleDrinks/qoj-vp)，用同一个浏览器登录 `qoj.ac`，然后运行下面的命令。
+在 Hydro Contest OS 的 Firefox ESR 安装 [QOJ VP 0.4.7 或更新版本](https://github.com/LittleDrinks/qoj-vp/releases)，并在同一个 Firefox 中登录 `qoj.ac`。
 
 ```bash
-qoj login --with-browser
+qoj login --with-browser --browser firefox-esr
 qoj contest 3387
 qoj status
 submit a.cpp
 ```
 
-登录、绑定比赛、提交和回执查询会使用浏览器里的 QOJ 会话。用 `qoj login --with-browser --browser PATH` 可以为后续命令保存 Chrome 或 Ego 的启动路径。也可以加 `--no-browser`，把终端显示的链接粘贴到已安装扩展的浏览器地址栏。浏览器登录目前支持 `qoj.ac`，源码大小上限为 512 KiB。运行 `qoj login` 可以改回终端账号密码登录。
+登录、绑定比赛、提交和回执查询会使用浏览器里的 QOJ 会话。首次连接保存 `--browser` 指定的浏览器。Firefox 默认读取该安装的默认配置。使用其他 Firefox 配置时，将 `QOJ_FIREFOX_PROFILE` 设为 `about:support` 显示的配置文件夹。
+
+Chrome 或 Ego 可加载 QOJ VP 的 Chromium 版，并在首次连接时用 `--browser PATH` 保存对应的浏览器路径。加 `--no-browser` 会在终端显示连接链接，可手动在装有扩展的浏览器中打开。
+
+浏览器登录支持 `qoj.ac`，源码大小上限为 512 KiB。运行 `qoj login` 可以改回终端账号密码登录。
 
 ## 提交
 
