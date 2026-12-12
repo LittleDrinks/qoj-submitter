@@ -9,7 +9,7 @@
 需要 Python 3.10 或更新版本和 [pipx](https://pipx.pypa.io/)。初次安装、更新和重装都可以使用 GitHub Releases 的 wheel。
 
 ```bash
-pipx install --force 'https://github.com/LittleDrinks/qoj-submitter/releases/download/v0.2.1/qoj_submitter_direct-0.2.1-py3-none-any.whl'
+pipx install --force 'https://github.com/LittleDrinks/qoj-submitter/releases/download/v0.2.2/qoj_submitter_direct-0.2.2-py3-none-any.whl'
 ```
 
 其他版本及对应安装包见 [GitHub Releases](https://github.com/LittleDrinks/qoj-submitter/releases)。
@@ -58,7 +58,7 @@ qoj status
 submit a.cpp
 ```
 
-登录、绑定比赛、提交和回执查询会使用浏览器里的 QOJ 会话。首次连接保存 `--browser` 指定的浏览器。Firefox 默认读取该安装的默认配置。使用其他 Firefox 配置时，将 `QOJ_FIREFOX_PROFILE` 设为 `about:support` 显示的配置文件夹。
+登录、绑定比赛、提交和回执查询会使用浏览器里的 QOJ 会话。搭配 QOJ VP 0.4.8 及以上版本时，已打开的 Firefox 在后台处理终端请求。首次连接保存 `--browser` 指定的浏览器。Firefox 默认读取该安装的默认配置。使用其他 Firefox 配置时，将 `QOJ_FIREFOX_PROFILE` 设为 `about:support` 显示的配置文件夹。
 
 Chrome 或 Ego 可加载 QOJ VP 的 Chromium 版，并在首次连接时用 `--browser PATH` 保存对应的浏览器路径。加 `--no-browser` 会在终端显示连接链接，可手动在装有扩展的浏览器中打开。
 

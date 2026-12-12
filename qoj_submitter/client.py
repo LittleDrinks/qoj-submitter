@@ -24,6 +24,10 @@ class TransientReadError(QojError):
     pass
 
 
+class BrowserConnectionError(requests.ConnectionError):
+    pass
+
+
 class ChallengeError(QojError):
     def __init__(self, url):
         parsed = urlparse(url)
@@ -190,7 +194,8 @@ class QojClient:
                     if isinstance(exc, requests.exceptions.SSLError):
                         self.log('read-error', f"{path} TLS verification failed")
                         raise QojError("TLS certificate verification failed") from exc
-                    reason = f"Network read failed: {exc.__class__.__name__}"
+                    reason = (str(exc) if isinstance(exc, BrowserConnectionError)
+                              else f"Network read failed: {exc.__class__.__name__}")
                     self.log('read-error', f"{path} {reason}")
                     response = None
                 except AttachmentTooLarge as exc:
