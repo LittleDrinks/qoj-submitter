@@ -8,8 +8,11 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import secrets
 import shutil
+import socket
+import stat
 import sys
 from threading import Thread
 from uuid import UUID
@@ -17,7 +20,7 @@ from uuid import UUID
 import requests
 
 from .browser import open_page
-from .client import QojError
+from .client import BrowserConnectionError, QojError
 
 
 EXTENSION_ORIGIN = "chrome-extension://ckchbpflecnnhgdlnhcephoepkadfbfa"
@@ -129,6 +132,24 @@ def firefox_extension_origin(profile):
     raise QojError("Open Firefox with QOJ VP installed before connecting from the terminal.")
 
 
+def connect_firefox_background(origin, port, token):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    directory = runtime / "qoj-vp"
+    path = directory / f"{origin.removeprefix('moz-extension://')}.sock"
+    try:
+        details = directory.lstat()
+        if not stat.S_ISDIR(details.st_mode) or details.st_uid != os.getuid() or details.st_mode & 0o077:
+            return False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(1)
+            connection.connect(str(path))
+            connection.sendall(json.dumps({"port": port, "token": token}).encode("utf-8") + b"\n")
+            with connection.makefile("rb") as response:
+                return response.readline(4) == b"ok\n"
+    except OSError:
+        return False
+
+
 class WorkbenchSession(requests.Session):
     def __init__(self, *, executable=None, manual=False, connect_timeout=90):
         super().__init__()
@@ -142,6 +163,7 @@ class WorkbenchSession(requests.Session):
         self.thread = None
         self.connected = False
         self.origin = EXTENSION_ORIGIN
+        self.background = False
 
     def accepts_origin(self, origin):
         # Firefox can omit Origin for extension fetches covered by host_permissions.
@@ -160,6 +182,10 @@ class WorkbenchSession(requests.Session):
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         token = self.authorization.decode().split()[1]
+        if (sys.platform == "linux" and not self.manual and self.origin.startswith("moz-extension://")
+                and connect_firefox_background(self.origin, self.server.server_port, token)):
+            self.background = True
+            return
         url = f"{self.origin}/cli.html#{self.server.server_port}/{token}"
         print(f"Connect QOJ VP in your browser: {url}", file=sys.stderr, flush=True)
         if not self.manual and executable:
@@ -192,13 +218,16 @@ class WorkbenchSession(requests.Session):
             reply = result.get(timeout=timeout + 10 if self.connected else self.connect_timeout)
         except Empty as exc:
             if not self.connected:
+                if self.background:
+                    raise QojError("QOJ VP did not respond in Firefox. Restart Firefox and try again.") from exc
                 raise QojError("QOJ VP did not connect. Open the link above in the browser with QOJ VP installed.") from exc
             raise requests.ConnectionError("QOJ VP did not return the browser response") from exc
         finally:
             self.pending.pop(identifier, None)
         self.connected = True
-        if reply.get("error"):
-            raise requests.RequestException("QOJ VP could not complete the browser request")
+        if error := reply.get("error"):
+            detail = error if isinstance(error, str) and re.fullmatch(r"[A-Z_]{4,40}", error) else "BROWSER_REQUEST_FAILED"
+            raise BrowserConnectionError(f"QOJ VP browser request failed ({detail})")
         try:
             payload = reply["response"]
             response = requests.Response()
